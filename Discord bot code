@@ -1,0 +1,312 @@
+import discord
+from discord.ext import commands
+import json
+import os
+import random
+
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+BALANCE_FILE = "balances.json"
+
+# ----------- Balance System -----------
+def load_balances():
+    if not os.path.exists(BALANCE_FILE):
+        return {}
+    with open(BALANCE_FILE, "r") as f:
+        return json.load(f)
+
+def save_balances(balances):
+    with open(BALANCE_FILE, "w") as f:
+        json.dump(balances, f)
+
+def get_balance(user_id):
+    balances = load_balances()
+    return balances.get(str(user_id), 0)
+
+def update_balance(user_id, amount):
+    balances = load_balances()
+    balances[str(user_id)] = max(0, min(1000, balances.get(str(user_id), 0) + amount))
+    save_balances(balances)
+
+# ----------- Blackjack -----------
+class BlackjackView(discord.ui.View):
+    def __init__(self, user, bet):
+        super().__init__()
+        self.user = user
+        self.bet = bet
+        self.player_hand = [random.randint(1, 11), random.randint(1, 11)]
+        self.dealer_hand = [random.randint(1, 11), random.randint(1, 11)]
+
+    def hand_value(self, hand):
+        return sum(hand)
+
+    @discord.ui.button(label="Hit", style=discord.ButtonStyle.green)
+    async def hit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user != self.user:
+            return await interaction.response.send_message("This isn’t your game.", ephemeral=True)
+
+        self.player_hand.append(random.randint(1, 11))
+        if self.hand_value(self.player_hand) > 21:
+            update_balance(self.user.id, -self.bet)
+            await interaction.response.edit_message(content=f"💥 You busted with {self.player_hand}! Lost {self.bet}.", view=None)
+        else:
+            await interaction.response.edit_message(content=f"Your hand: {self.player_hand} (total {self.hand_value(self.player_hand)})\nDealer shows: {self.dealer_hand[0]}", view=self)
+
+    @discord.ui.button(label="Stand", style=discord.ButtonStyle.red)
+    async def stand(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user != self.user:
+            return await interaction.response.send_message("This isn’t your game.", ephemeral=True)
+
+        while self.hand_value(self.dealer_hand) < 17:
+            self.dealer_hand.append(random.randint(1, 11))
+
+        player_val = self.hand_value(self.player_hand)
+        dealer_val = self.hand_value(self.dealer_hand)
+
+        if dealer_val > 21 or player_val > dealer_val:
+            update_balance(self.user.id, self.bet)
+            result = f"✅ You win {self.bet}!"
+        elif player_val < dealer_val:
+            update_balance(self.user.id, -self.bet)
+            result = f"❌ You lose {self.bet}."
+        else:
+            result = "🤝 It’s a tie!"
+
+        await interaction.response.edit_message(content=f"Your hand: {self.player_hand} ({player_val})\nDealer: {self.dealer_hand} ({dealer_val})\n{result}", view=None)
+
+# ----------- Coinflip -----------
+class CoinflipView(discord.ui.View):
+    def __init__(self, user, bet):
+        super().__init__()
+        self.user = user
+        self.bet = bet
+
+    @discord.ui.button(label="Heads", style=discord.ButtonStyle.blurple)
+    async def heads(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.resolve(interaction, "Heads")
+
+    @discord.ui.button(label="Tails", style=discord.ButtonStyle.blurple)
+    async def tails(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.resolve(interaction, "Tails")
+
+    async def resolve(self, interaction, choice):
+        if interaction.user != self.user:
+            return await interaction.response.send_message("This isn’t your game.", ephemeral=True)
+
+        win_chance = 0.2 if self.bet > 2 else 0.5
+        outcome = random.choice(["Heads", "Tails"])
+        if random.random() < win_chance and choice == outcome:
+            update_balance(self.user.id, self.bet)
+            result = f"✅ You won {self.bet}!"
+        else:
+            update_balance(self.user.id, -self.bet)
+            result = f"❌ You lost {self.bet}."
+
+        await interaction.response.edit_message(content=f"Coin landed on **{outcome}**. {result}", view=None)
+
+# Duplicate bot creation removed - using the bot instance from top of file
+
+# --- Mines Game ---
+class MineButton(discord.ui.Button):
+    def __init__(self, x, y, parent):
+        super().__init__(style=discord.ButtonStyle.gray, label="⬛", row=y)
+        self.x = x
+        self.y = y
+        self.parent_view = parent
+        self.clicked = False
+
+    async def callback(self, interaction: discord.Interaction):
+        if self.clicked:
+            await interaction.response.defer()
+            return
+
+        self.clicked = True
+        if (self.x, self.y) in self.parent_view.bomb_coords:
+            # bomb
+            self.style = discord.ButtonStyle.danger
+            self.label = "💣"
+            self.disabled = True
+            update_balance(self.parent_view.author.id, -self.parent_view.bet)
+            await interaction.response.edit_message(
+                content=f"💥 Boom! You hit a bomb. Game over. You lost {self.parent_view.bet} coins. Your new balance is {get_balance(self.parent_view.author.id)}",
+                view=self.parent_view
+            )
+            for child in self.parent_view.children:
+                child.disabled = True
+            await interaction.edit_original_response(view=self.parent_view)
+        else:
+            self.style = discord.ButtonStyle.green
+            self.label = "✅"
+            self.disabled = True
+            self.parent_view.revealed += 1
+
+            if self.parent_view.revealed == self.parent_view.safe_tiles:
+                # player cleared all safe tiles
+                winnings = self.parent_view.bet * 4
+                await interaction.response.edit_message(
+                    content=f"🎉 You cleared all safe tiles! You win {winnings} coins!",
+                    view=self.parent_view
+                )
+                for child in self.parent_view.children:
+                    child.disabled = True
+                await interaction.edit_original_response(view=self.parent_view)
+            else:
+                await interaction.response.edit_message(view=self.parent_view)
+
+class MinesView(discord.ui.View):
+    def __init__(self, author, bet):
+        super().__init__(timeout=None)
+        self.author = author
+        self.bet = bet
+        self.revealed = 0
+
+        # bombs based on bet
+        if bet > 2:
+            self.bombs = 8
+        else:
+            self.bombs = 5
+
+        self.grid_size = 4
+        self.total_tiles = self.grid_size * self.grid_size
+        self.safe_tiles = self.total_tiles - self.bombs
+
+        # choose bomb coords
+        coords = [(x, y) for y in range(self.grid_size) for x in range(self.grid_size)]
+        self.bomb_coords = set(random.sample(coords, self.bombs))
+
+        for y in range(self.grid_size):
+            for x in range(self.grid_size):
+                self.add_item(MineButton(x, y, self))
+
+@bot.command()
+async def mines(ctx, bet: int = 1):
+    """Start a Mines game.
+    Usage: !mines <bet>"""
+    await ctx.send(f"💣 Mines started! Bet: {bet} coins. Click tiles to reveal:",
+                   view=MinesView(ctx.author, bet))
+
+# ----------- Chances -----------
+class ChancesView(discord.ui.View):
+    def __init__(self, user, bet):
+        super().__init__()
+        self.user = user
+        self.bet = bet
+        for chance in [10, 25, 50, 75]:
+            self.add_item(self.ChanceButton(chance, self))
+
+    class ChanceButton(discord.ui.Button):
+        def __init__(self, chance, parent):
+            super().__init__(label=f"{chance}%", style=discord.ButtonStyle.blurple)
+            self.chance = chance
+            self.parent = parent
+
+        async def callback(self, interaction: discord.Interaction):
+            if interaction.user != self.parent.user:
+                return await interaction.response.send_message("This isn’t your game.", ephemeral=True)
+
+            win_chance = 0.2 if self.parent.bet > 2 else self.chance / 100
+            if random.random() < win_chance:
+                update_balance(self.parent.user.id, self.parent.bet)
+                result = f"✅ You won {self.parent.bet}!"
+            else:
+                update_balance(self.parent.user.id, -self.parent.bet)
+                result = f"❌ You lost {self.parent.bet}."
+
+            await interaction.response.edit_message(content=f"🎲 {self.chance}% chance.\n{result}", view=None)
+
+# ----------- Commands -----------
+@bot.command()
+async def balance(ctx):
+    await ctx.send(f"💰 You have {get_balance(ctx.author.id)} points.")
+
+@bot.command()
+async def blackjack(ctx, bet: float):
+    if bet < 1: return await ctx.send("Minimum bet is 1")
+    if get_balance(ctx.author.id) < bet: return await ctx.send("Not enough points!")
+    view = BlackjackView(ctx.author, bet)
+    await ctx.send(f"🃏 Blackjack started!\nYour hand: {view.player_hand}", view=view)
+
+@bot.command()
+async def coinflip(ctx, bet: float):
+    if bet < 1: return await ctx.send("Minimum bet is 1")
+    if get_balance(ctx.author.id) < bet: return await ctx.send("Not enough points!")
+    await ctx.send("🪙 Choose Heads or Tails:", view=CoinflipView(ctx.author, bet))
+
+@bot.command(name="newmines")
+async def new_mines(ctx, bet: float):
+    if bet < 1:
+        return await ctx.send("Minimum bet is 1")
+    if get_balance(ctx.author.id) < bet:
+        return await ctx.send("Not enough points!")
+
+    await ctx.send("💣 Mines started! Click tiles to reveal:", view=MinesView(ctx.author, bet))
+
+@bot.command()
+async def chances(ctx, bet: float):
+    if bet < 1: return await ctx.send("Minimum bet is 1")
+    if get_balance(ctx.author.id) < bet: return await ctx.send("Not enough points!")
+    await ctx.send("🎲 Choose your chance:", view=ChancesView(ctx.author, bet))
+
+# Admin commands
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def addcoins(ctx, member: discord.Member, amount: int):
+    update_balance(member.id, amount)
+    await ctx.send(f"Added {amount} points to {member.mention}.")
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def removecoins(ctx, member: discord.Member, amount: int):
+    update_balance(member.id, -amount)
+    await ctx.send(f"Removed {amount} points from {member.mention}.")
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def checkpoints(ctx, member: discord.Member):
+    """Check the points of a specific player"""
+    points = get_balance(member.id)
+    await ctx.send(f"💰 {member.mention} has **{points} points**.")
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def leaderboard(ctx):
+    """Show the top 10 players by points"""
+    balances = load_balances()
+    
+    if not balances:
+        return await ctx.send("📊 No players have earned points yet!")
+    
+    # Sort players by points (highest first)
+    sorted_players = sorted(balances.items(), key=lambda x: x[1], reverse=True)
+    top_10 = sorted_players[:10]
+    
+    leaderboard_text = "🏆 **LEADERBOARD - Top 10 Players** 🏆\n\n"
+    
+    for i, (user_id, points) in enumerate(top_10, 1):
+        try:
+            user = await bot.fetch_user(int(user_id))
+            username = user.display_name if user else f"User {user_id}"
+        except:
+            username = f"Unknown User"
+        
+        # Add medal emojis for top 3
+        medal = ""
+        if i == 1:
+            medal = "🥇 "
+        elif i == 2:
+            medal = "🥈 "
+        elif i == 3:
+            medal = "🥉 "
+        
+        leaderboard_text += f"{medal}**{i}.** {username} - **{points} points**\n"
+    
+    await ctx.send(leaderboard_text)
+
+# ----------- Run Bot -----------
+TOKEN = os.getenv("TOKEN")
+if TOKEN:
+    bot.run(TOKEN)
+else:
+    print("❌ TOKEN not found. Please set it in Replit Secrets.")
